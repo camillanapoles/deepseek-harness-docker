@@ -1,0 +1,233 @@
+# syntax=docker/dockerfile:1.7
+# Optimized multi-stage Dockerfile for cdocker / chroot-distro 3.3.0 on linux/arm64 (Android/Termux & Linux).
+#
+# Targets:
+#   - runtime-slim (default): Debian 13 Trixie + glibc 2.41 + Node 24.22.3 + DSH + pnpm + essential coding CLI tools.
+#                             Omits Chromium/Xvfb/noVNC/CJK fonts (~70% smaller image, ~120 MiB RAM, 3-5x faster builds).
+#   - runtime-full          : Adds Debian Chromium + Xvfb + Openbox + x11vnc + noVNC + Browser Use on top of runtime-slim.
+
+ARG NODE_SLIM_IMAGE=docker.io/library/node:24.22.3-trixie-slim
+
+# ---------------------------------------------------------------------------
+# Stage 1: Native builder (compiles node-pty / koffi in parallel with caches)
+# ---------------------------------------------------------------------------
+FROM ${NODE_SLIM_IMAGE} AS installer
+
+ARG DSH_VERSION=0.2.3-alpha.2
+ARG PNPM_VERSION=10.15.1
+
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      python3; \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources
+
+RUN --mount=type=cache,id=dsh-npm-cache,target=/root/.npm,sharing=locked \
+    set -eux; \
+    jobs="$(nproc 2>/dev/null || echo 4)"; \
+    export MAKEFLAGS="-j${jobs}"; \
+    export npm_config_jobs="${jobs}"; \
+    npm install --global --omit=dev --no-audit --no-fund \
+      --allow-scripts=@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs \
+      "@deepseek-ai/dsh@${DSH_VERSION}" \
+      "pnpm@${PNPM_VERSION}"; \
+    test "$(dsh --version)" = "${DSH_VERSION}"; \
+    test "$(pnpm --version)" = "${PNPM_VERSION}"
+
+# ---------------------------------------------------------------------------
+# Stage 2: Optimized slim runtime (default for Android/Termux cdocker)
+# ---------------------------------------------------------------------------
+FROM ${NODE_SLIM_IMAGE} AS runtime-slim
+
+ARG NODE_SLIM_IMAGE=docker.io/library/node:24.22.3-trixie-slim
+ARG DSH_VERSION=0.2.3-alpha.2
+ARG PNPM_VERSION=10.15.1
+ARG INCLUDE_BUILD_TOOLS=0
+
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache; \
+    apt-get update; \
+    extra_pkgs=""; \
+    if [ "${INCLUDE_BUILD_TOOLS}" = "1" ]; then \
+      extra_pkgs="build-essential"; \
+    fi; \
+    apt-get install --yes --no-install-recommends \
+      ca-certificates \
+      curl \
+      file \
+      git \
+      jq \
+      less \
+      openssh-client \
+      procps \
+      python3 \
+      ripgrep \
+      rsync \
+      tini \
+      unzip \
+      wget \
+      xz-utils \
+      zip \
+      ${extra_pkgs}; \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources; \
+    mkdir -p /usr/local/lib/node_modules/@deepseek-ai /opt/deepseek-harness
+
+COPY --from=installer /usr/local/lib/node_modules/@deepseek-ai/dsh /usr/local/lib/node_modules/@deepseek-ai/dsh
+COPY --from=installer /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
+COPY scripts/dsh-container /usr/local/bin/dsh
+COPY scripts/deepseek-harness-entrypoint /usr/local/bin/deepseek-harness-entrypoint
+COPY scripts/dsh-web-relay.cjs /opt/deepseek-harness/dsh-web-relay.cjs
+COPY --chown=node:node web.cordis.patch.yml /opt/deepseek-harness/web.cordis.patch.yml
+
+RUN set -eux; \
+    chmod -R a+rX /opt/deepseek-harness; \
+    chmod 0755 /usr/local/bin/dsh /usr/local/bin/deepseek-harness-entrypoint; \
+    ln -sf ../lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm; \
+    ln -sf ../lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx; \
+    mkdir -p /home/node/.dsh /workspace; \
+    chown -R node:node /home/node/.dsh /workspace; \
+    test "$(dsh --version)" = "${DSH_VERSION}"; \
+    test "$(pnpm --version)" = "${PNPM_VERSION}"; \
+    node -e 'require("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty")'
+
+ENV DSH_HOME=/home/node/.dsh \
+    DSH_TELEMETRY_DISABLED=1 \
+    DSH_WEB_RELAY_DISABLED=1 \
+    DSH_DESKTOP_ENABLED=0 \
+    DSH_BROWSER_USE_ENABLED=0 \
+    TINI_SUBREAPER=1 \
+    HOME=/workspace \
+    NPM_CONFIG_CACHE=/home/node/.dsh/npm-cache \
+    npm_config_store_dir=/home/node/.dsh/pnpm-store \
+    XDG_RUNTIME_DIR=/tmp/runtime-node \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_CONFIG_HOME=/tmp/.config \
+    XDG_DATA_HOME=/tmp/.local/share
+
+USER node
+WORKDIR /workspace
+EXPOSE 3080
+
+ARG IMAGE_VERSION=0.2.3-alpha.2-r1-cdocker
+ARG IMAGE_REVISION=unknown
+LABEL org.opencontainers.image.title="DeepSeek Harness (DSH) for Termux / chroot-distro (cdocker)" \
+      org.opencontainers.image.description="Optimized ARM64 DSH (@deepseek-ai/dsh) image for Termux/Android and Linux via cdocker & chroot-distro 3.3.0" \
+      org.opencontainers.image.source="https://github.com/camillanapoles/deepseek-harness-docker" \
+      org.opencontainers.image.url="https://github.com/camillanapoles/deepseek-harness-docker" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${IMAGE_REVISION}" \
+      io.github.runzhliu.deepseek-harness.base-image="${NODE_SLIM_IMAGE}" \
+      io.github.runzhliu.deepseek-harness.debian-codename="trixie" \
+      io.github.runzhliu.deepseek-harness.variant="cdocker-slim" \
+      io.github.runzhliu.deepseek-harness.upstream.npm="@deepseek-ai/dsh@${DSH_VERSION}"
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/deepseek-harness-entrypoint"]
+CMD ["web", "--patch", "/opt/deepseek-harness/web.cordis.patch.yml", "--no-open"]
+
+# ---------------------------------------------------------------------------
+# Stage 3: Optional Browser Use installer (only solved for --target runtime-full)
+# ---------------------------------------------------------------------------
+FROM installer AS browser-use-installer
+
+ARG DSH_VERSION=0.2.3-alpha.2
+
+RUN --mount=type=cache,id=dsh-npm-cache,target=/root/.npm,sharing=locked \
+    set -eux; \
+    mkdir -p /opt/dsh-browser-use; \
+    npm install \
+      --prefix /opt/dsh-browser-use \
+      --package-lock=false \
+      --omit=dev \
+      --no-audit \
+      --no-fund \
+      --ignore-scripts \
+      --legacy-peer-deps \
+      "@deepseek-ai/dsh-browser-use@${DSH_VERSION}" \
+      "@deepseek-ai/dsh-experimental-browser-use-playwright-mcp@${DSH_VERSION}"; \
+    test "$(node -p 'require("/opt/dsh-browser-use/node_modules/@deepseek-ai/dsh-browser-use/package.json").version')" = "${DSH_VERSION}"; \
+    test "$(node -p 'require("/opt/dsh-browser-use/node_modules/@deepseek-ai/dsh-experimental-browser-use-playwright-mcp/package.json").version')" = "${DSH_VERSION}"
+
+# ---------------------------------------------------------------------------
+# Stage 4: Optional full runtime with Chromium + noVNC + Browser Use
+# ---------------------------------------------------------------------------
+FROM runtime-slim AS runtime-full
+
+ARG DSH_VERSION=0.2.3-alpha.2
+ARG NOVNC_ASSET_REVISION=debian-1.6.0-2
+ARG INSTALL_CJK_FONTS=0
+
+USER root
+
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    cjk_pkg=""; \
+    if [ "${INSTALL_CJK_FONTS}" = "1" ]; then \
+      cjk_pkg="fonts-noto-cjk"; \
+    fi; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends \
+      chromium \
+      fonts-liberation \
+      novnc \
+      openbox \
+      websockify \
+      x11-utils \
+      x11vnc \
+      xterm \
+      xvfb \
+      ${cjk_pkg}; \
+    novnc_copy="$(mktemp -d)"; \
+    cp -a /usr/share/novnc/. "${novnc_copy}/"; \
+    mkdir -p "/usr/share/novnc/novnc-${NOVNC_ASSET_REVISION}"; \
+    cp -a "${novnc_copy}/." "/usr/share/novnc/novnc-${NOVNC_ASSET_REVISION}/"; \
+    rm -rf "${novnc_copy}"; \
+    if [ ! -e /usr/share/novnc/index.html ]; then \
+      ln -s vnc.html /usr/share/novnc/index.html; \
+    fi
+
+COPY --from=browser-use-installer /opt/dsh-browser-use/node_modules/. /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/
+COPY scripts/chromium-docker /usr/local/bin/chromium-docker
+COPY plugins/dsh-browser-desktop /opt/deepseek-harness/plugins/dsh-browser-desktop
+
+RUN set -eux; \
+    chmod -R a+rX /opt/deepseek-harness; \
+    chmod 0755 /usr/local/bin/chromium-docker; \
+    mkdir -p \
+      /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@runzhliu \
+      /opt/deepseek-harness/plugins/dsh-browser-desktop/node_modules/@deepseek-ai; \
+    ln -sf /opt/deepseek-harness/plugins/dsh-browser-desktop \
+      /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@runzhliu/dsh-browser-desktop; \
+    ln -sf /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery \
+      /opt/deepseek-harness/plugins/dsh-browser-desktop/node_modules/@deepseek-ai/schemastery; \
+    ln -sf chromium-docker /usr/local/bin/chrome; \
+    ln -sf chromium-docker /usr/local/bin/google-chrome; \
+    ln -sf chromium-docker /usr/local/bin/google-chrome-stable; \
+    node -e "Promise.all([import('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-browser-use/lib/index.js'), import('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-experimental-browser-use-playwright-mcp/lib/index.js')])"; \
+    chromium-docker --version
+
+ENV DSH_DESKTOP_ENABLED=1 \
+    DSH_BROWSER_USE_ENABLED=1 \
+    DSH_NOVNC_ASSET_REVISION=${NOVNC_ASSET_REVISION} \
+    CHROMIUM_FLAVOR=debian \
+    DISPLAY=:99 \
+    CHROME_BIN=/usr/local/bin/chromium-docker \
+    CHROME_PATH=/usr/local/bin/chromium-docker \
+    BROWSER=/usr/local/bin/chromium-docker \
+    PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/chromium-docker
+
+USER node
+WORKDIR /workspace
+EXPOSE 3080 6080
+
+LABEL io.github.runzhliu.deepseek-harness.variant="cdocker-full" \
+      io.github.runzhliu.deepseek-harness.chromium.flavor="debian"

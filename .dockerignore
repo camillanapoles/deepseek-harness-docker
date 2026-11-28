@@ -1,5 +1,7 @@
 *
 !Dockerfile
+!Dockerfile.cdocker
+!Dockerfile.cdocker-superagent
 !Dockerfile.market
 !Dockerfile.superagent
 !web.cordis.patch.yml
@@ -8,9 +10,13 @@
 !scripts/chromium-docker
 !scripts/deepseek-harness-entrypoint
 !scripts/deepseek-harness-market-entrypoint
+!scripts/dsh-container
 !scripts/dsh-market-repair-store
+!scripts/dsh-ssh-runtime
+!scripts/dsh-web-relay.cjs
 !scripts/superagent-init.cjs
 !scripts/deepseek-harness-superagent-entrypoint
+!scripts/deepseek-harness-cdocker-superagent-entrypoint
 !superagent/
 !superagent/runtime/
 !superagent/runtime/package.json

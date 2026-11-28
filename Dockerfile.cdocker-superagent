@@ -1,0 +1,240 @@
+# syntax=docker/dockerfile:1.7
+# Optimized cdocker build for DeepSeek Harness Super Agent + Market + SSH Runtime on linux/arm64.
+# Extends localhost/deepseek-harness:0.2.3-alpha.2-r1-cdocker-full (Chromium + noVNC + Browser Use).
+
+ARG NODE_SLIM_IMAGE=docker.io/library/node:24.22.3-trixie-slim
+ARG BASE_IMAGE=localhost/deepseek-harness:0.2.3-alpha.2-r1-cdocker-full
+
+# ---------------------------------------------------------------------------
+# Stage 1: Resolve optional community market package in isolation
+# ---------------------------------------------------------------------------
+FROM ${NODE_SLIM_IMAGE} AS market-installer
+
+ARG DSH_MARKET_VERSION=1.66.9
+
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends ca-certificates
+
+RUN --mount=type=cache,id=dsh-npm-cache,target=/root/.npm,sharing=locked \
+    set -eux; \
+    mkdir -p /opt/dshmarket; \
+    npm pack --pack-destination /tmp "dshmarket@${DSH_MARKET_VERSION}"; \
+    tar --extract --gzip \
+      --file "/tmp/dshmarket-${DSH_MARKET_VERSION}.tgz" \
+      --strip-components=1 \
+      --directory /opt/dshmarket; \
+    npm install \
+      --prefix /opt/dshmarket \
+      --package-lock=false \
+      --omit=dev \
+      --no-audit \
+      --no-fund \
+      --ignore-scripts \
+      --legacy-peer-deps; \
+    test "$(node -p 'require("/opt/dshmarket/package.json").version')" = "${DSH_MARKET_VERSION}"; \
+    test -f /opt/dshmarket/LICENSE; \
+    rm -f "/tmp/dshmarket-${DSH_MARKET_VERSION}.tgz"
+
+# ---------------------------------------------------------------------------
+# Stage 2: Build pinned DeepSeek Super Agent prototype
+# ---------------------------------------------------------------------------
+FROM ${NODE_SLIM_IMAGE} AS superagent-builder
+
+ARG SUPERAGENT_REVISION=6337fc823ce20251c8de8085948165c81aaa701e
+ARG SUPERAGENT_SOURCE_SHA256=09a0de081f43a0b3347fa0ea116ae9e0c2437d02866b000e41a1e6d4a1a9cb65
+ARG SUPERAGENT_PNPM_VERSION=11.7.0
+
+WORKDIR /build/superagent
+
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends ca-certificates curl git patch procps python3
+
+RUN --mount=type=cache,id=dsh-npm-cache,target=/root/.npm,sharing=locked \
+    set -eux; \
+    curl --fail --location --retry 3 --output /tmp/superagent.tar.gz \
+      "https://codeload.github.com/deepseek-ai/dsh-superagent-prototype/tar.gz/${SUPERAGENT_REVISION}"; \
+    echo "${SUPERAGENT_SOURCE_SHA256}  /tmp/superagent.tar.gz" | sha256sum --check --strict -; \
+    tar --extract --gzip --file /tmp/superagent.tar.gz --strip-components=1 --directory /build/superagent; \
+    rm -f /tmp/superagent.tar.gz; \
+    npm install --global --ignore-scripts --no-audit --no-fund "pnpm@${SUPERAGENT_PNPM_VERSION}"; \
+    pnpm install --frozen-lockfile --ignore-scripts
+
+COPY superagent/container-compat.patch /tmp/container-compat.patch
+RUN set -eux; \
+    patch -p1 < /tmp/container-compat.patch; \
+    pnpm exec tsc --noEmit; \
+    pnpm exec vitest run --maxWorkers=2; \
+    pnpm run build; \
+    mkdir -p /out/package /out/defaults; \
+    npm pack --pack-destination /out; \
+    tar --extract --gzip --file /out/dsh-superagent-0.1.0.tgz --strip-components=1 --directory /out/package; \
+    node --experimental-transform-types --input-type=module -e \
+      "import { Store } from './src/app/store.ts'; const s = new Store('/out/defaults/orchestrator.sqlite'); s.saveSettings({paused:true, eval:{mode:'off'}, sources:{github:{enabled:false,config:{}},feishu:{enabled:false,config:{}}}}); s.close();"
+
+COPY superagent/runtime/package.json superagent/runtime/package-lock.json /out/runtime/
+RUN --mount=type=cache,id=dsh-npm-cache,target=/root/.npm,sharing=locked \
+    set -eux; \
+    npm ci --prefix /out/runtime --omit=dev --ignore-scripts --no-audit --no-fund; \
+    node -e "const a=require('./package.json').dependencies,b=require('/out/runtime/package.json').dependencies; if(JSON.stringify(a)!==JSON.stringify(b)) throw Error('Update the production dependency lock for this upstream revision')"
+
+# ---------------------------------------------------------------------------
+# Stage 3: Final Super Agent + Market + SSH Runtime over cdocker-full
+# ---------------------------------------------------------------------------
+FROM ${BASE_IMAGE}
+
+ARG TARGETARCH
+ARG DSH_MARKET_VERSION=1.66.9
+ARG GH_VERSION=2.103.3
+ARG GH_AMD64_SHA256=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
+ARG GH_ARM64_SHA256=ee32df2323c8847f5fac6cb6b4b69ca75828e9329a8f22f677021f7b3306ce63
+ARG SUPERAGENT_REVISION=6337fc823ce20251c8de8085948165c81aaa701e
+ARG SUPERAGENT_SOURCE_SHA256=09a0de081f43a0b3347fa0ea116ae9e0c2437d02866b000e41a1e6d4a1a9cb65
+ARG SUPERAGENT_IMAGE_VERSION=0.2.3-alpha.2-r1-cdocker-superagent
+ARG IMAGE_REVISION=unknown
+
+USER root
+
+# Install tmux, git-lfs, openssh-server (for non-root loopback SSH runtime), and pinned gh CLI
+RUN --mount=type=cache,id=dsh-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=dsh-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    set -eux; \
+    apt-get update; \
+    apt-get install --yes --no-install-recommends \
+      tmux \
+      git-lfs \
+      openssh-server; \
+    arch="${TARGETARCH:-arm64}"; \
+    case "${arch}" in \
+      amd64) checksum="${GH_AMD64_SHA256}" ;; \
+      arm64) checksum="${GH_ARM64_SHA256}" ;; \
+      *) echo "unsupported arch: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --location --retry 3 --output /tmp/gh.tar.gz \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz"; \
+    echo "${checksum}  /tmp/gh.tar.gz" | sha256sum --check --strict -; \
+    tar --extract --gzip --file /tmp/gh.tar.gz --directory /tmp "gh_${GH_VERSION}_linux_${arch}/bin/gh"; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${arch}"; \
+    # Unlock node account shadow entry ('*' instead of '!') so UsePAM no + PubkeyAuthentication works
+    usermod -p '*' node; \
+    mkdir -p /run/sshd /run/dsh-ssh /opt/dsh-superagent /opt/deepseek-harness/superagent-template; \
+    chown node:node /opt/dsh-superagent /opt/deepseek-harness/superagent-template
+
+# Persistent outbound SSH client config (keeps keys in $DSH_HOME/ssh, never inside /workspace git repos)
+# + login profile snippet so `ssh -p 2222 node@127.0.0.1` drops straight into /workspace with full DSH env
+RUN set -eux; \
+    mkdir -p /etc/ssh/ssh_config.d /etc/profile.d; \
+    printf '%s\n' \
+      'Host *' \
+      '    IdentityFile /home/node/.dsh/ssh/id_ed25519' \
+      '    UserKnownHostsFile /home/node/.dsh/ssh/known_hosts' \
+      '    ServerAliveInterval 30' \
+      '    ServerAliveCountMax 3' \
+      > /etc/ssh/ssh_config.d/99-dsh-runtime.conf; \
+    chmod 0644 /etc/ssh/ssh_config.d/99-dsh-runtime.conf; \
+    printf '%s\n' \
+      'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"' \
+      'export DSH_HOME="${DSH_HOME:-/home/node/.dsh}"' \
+      'export GH_CONFIG_DIR="${GH_CONFIG_DIR:-/home/node/.dsh/gh-superagent}"' \
+      'export npm_config_store_dir="${npm_config_store_dir:-/home/node/.dsh/pnpm-store}"' \
+      'export DSH_TELEMETRY_DISABLED=1' \
+      'if [ -d /workspace ] && [ "${PWD:-}" = "/home/node" ]; then' \
+      '  cd /workspace 2>/dev/null || true' \
+      'fi' \
+      > /etc/profile.d/dsh-runtime.sh; \
+    chmod 0644 /etc/profile.d/dsh-runtime.sh; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'set -eu' \
+      'ssh_dir="${DSH_HOME:-/home/node/.dsh}/ssh"' \
+      'key="${ssh_dir}/id_ed25519"' \
+      'mkdir -p "${ssh_dir}"' \
+      'chmod 0700 "${ssh_dir}"' \
+      'if [ ! -f "${key}" ]; then' \
+      '  ssh-keygen -t ed25519 -N "" -C "dsh-superagent@cdocker" -f "${key}"' \
+      '  chmod 0600 "${key}"' \
+      'fi' \
+      'echo "Public key (${key}.pub):"' \
+      'cat "${key}.pub"' \
+      > /usr/local/bin/dsh-ssh-keygen; \
+    chmod 0755 /usr/local/bin/dsh-ssh-keygen
+
+# Install dshmarket + market entrypoint/patch
+COPY --from=market-installer /opt/dshmarket /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket
+COPY --chown=node:node web.market.cordis.patch.yml /opt/deepseek-harness/web.cordis.patch.yml
+COPY scripts/deepseek-harness-entrypoint /usr/local/bin/deepseek-harness-entrypoint
+COPY scripts/deepseek-harness-market-entrypoint /usr/local/bin/deepseek-harness-market-entrypoint
+COPY scripts/dsh-market-repair-store /usr/local/bin/dsh-market-repair-store
+
+# Install dsh-superagent package, runtime deps, defaults, and entrypoints
+COPY --from=superagent-builder --chown=node:node /out/package/ /opt/dsh-superagent/
+COPY --from=superagent-builder --chown=node:node /out/runtime/node_modules/ /opt/dsh-superagent/node_modules/
+COPY --from=superagent-builder --chown=node:node /out/defaults/ /opt/deepseek-harness/superagent-defaults/
+COPY scripts/superagent-init.cjs /opt/deepseek-harness/superagent-init.cjs
+COPY scripts/deepseek-harness-superagent-entrypoint /usr/local/bin/deepseek-harness-superagent-entrypoint
+COPY scripts/dsh-ssh-runtime /usr/local/bin/dsh-ssh-runtime
+COPY scripts/deepseek-harness-cdocker-superagent-entrypoint /usr/local/bin/deepseek-harness-cdocker-superagent-entrypoint
+
+RUN set -eux; \
+    chmod -R a+rX /opt/deepseek-harness /opt/dsh-superagent; \
+    chmod 0755 \
+      /usr/local/bin/deepseek-harness-entrypoint \
+      /usr/local/bin/deepseek-harness-market-entrypoint \
+      /usr/local/bin/dsh-market-repair-store \
+      /usr/local/bin/deepseek-harness-superagent-entrypoint \
+      /usr/local/bin/dsh-ssh-runtime \
+      /usr/local/bin/deepseek-harness-cdocker-superagent-entrypoint; \
+    ln -sfn /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai /opt/dsh-superagent/node_modules/@deepseek-ai; \
+    test "$(node -p 'require("/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket/package.json").version')" = "${DSH_MARKET_VERSION}"; \
+    node -e "import('/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/dshmarket/lib/index.js')"; \
+    gh --version; \
+    tmux -V; \
+    git lfs version; \
+    /usr/sbin/sshd -V 2>&1 || true
+
+USER node
+RUN set -eux; \
+    export npm_config_store_dir=/home/node/.dsh/pnpm-store; \
+    DSH_HOME=/opt/deepseek-harness/superagent-template dsh web --dump-config >/dev/null; \
+    DSH_HOME=/opt/deepseek-harness/superagent-template dsh plugin --profile web add --ignore-scripts link:/opt/dsh-superagent; \
+    ln -sfn /opt/dsh-superagent /opt/deepseek-harness/superagent-template/profiles/web/node_modules/dsh-superagent; \
+    sed -i '/^\[\][[:space:]]*$/d' /opt/deepseek-harness/superagent-template/profiles/web/cordis.patch.yml; \
+    printf '\n- id: dsh-superagent\n  config:\n    stateDir: !!js process.env.DSH_HOME + "/state/superagent"\n' \
+      >> /opt/deepseek-harness/superagent-template/profiles/web/cordis.patch.yml; \
+    node -e "const f=require('node:fs'),p=require('node:path'); for(const [root,keep] of [['/opt/deepseek-harness/superagent-template',['profiles']],['/home/node/.dsh',[]]]) for(const name of f.readdirSync(root)) if(!keep.includes(name)) f.rmSync(p.join(root,name),{recursive:true,force:true})"
+
+ENV GH_CONFIG_DIR=/home/node/.dsh/gh-superagent \
+    npm_config_store_dir=/home/node/.dsh/pnpm-store \
+    DSH_WEB_RELAY_DISABLED=1 \
+    DSH_DESKTOP_ENABLED=1 \
+    DSH_BROWSER_USE_ENABLED=1 \
+    DSH_SSH_ENABLED=1 \
+    DSH_SSH_PORT=2222 \
+    TINI_SUBREAPER=1
+
+WORKDIR /workspace
+EXPOSE 3080 6080 2222
+
+LABEL org.opencontainers.image.title="DeepSeek Harness (DSH) Super Agent for Termux / chroot-distro (cdocker + SSH)" \
+      org.opencontainers.image.description="Optimized ARM64 DSH Super Agent + Market + Chromium/noVNC + loopback SSH runtime for Termux/Android and Linux via cdocker & chroot-distro 3.3.0" \
+      org.opencontainers.image.source="https://github.com/camillanapoles/deepseek-harness-docker" \
+      org.opencontainers.image.url="https://github.com/camillanapoles/deepseek-harness-docker" \
+      org.opencontainers.image.version="${SUPERAGENT_IMAGE_VERSION}" \
+      org.opencontainers.image.revision="${IMAGE_REVISION}" \
+      io.github.runzhliu.deepseek-harness.variant="cdocker-superagent" \
+      io.github.runzhliu.deepseek-harness.dshmarket-version="${DSH_MARKET_VERSION}" \
+      io.github.runzhliu.deepseek-harness.superagent-revision="${SUPERAGENT_REVISION}" \
+      io.github.runzhliu.deepseek-harness.superagent-source-sha256="${SUPERAGENT_SOURCE_SHA256}"
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/deepseek-harness-cdocker-superagent-entrypoint"]
+CMD ["--profile", "web", "--patch", "/opt/deepseek-harness/web.cordis.patch.yml", "--no-open"]

@@ -18,10 +18,23 @@ CADDY_VERSION ?= 2.11.4
 CADDY_IMAGE ?= docker.io/library/caddy:$(CADDY_VERSION)-alpine
 PODMAN ?= podman
 PODMAN_COMPOSE ?= podman-compose
+CDOCKER ?= cdocker
+CDOCKER_COMPOSE ?= cdocker-compose
+CDOCKER_PLATFORM ?= linux/arm64
+CDOCKER_TARGET ?= runtime-slim
+CDOCKER_IMAGE ?= localhost/deepseek-harness
+CDOCKER_IMAGE_VERSION ?= $(IMAGE_VERSION)-cdocker
+CDOCKER_FULL_VERSION ?= $(IMAGE_VERSION)-cdocker-full
+CDOCKER_SUPERAGENT_VERSION ?= $(IMAGE_VERSION)-cdocker-superagent
+CDOCKER_CACHE_DIR ?= .cdocker-cache
+DSH_SSH_PORT ?= 2222
+NODE_SLIM_IMAGE ?= docker.io/library/node:24.22.3-trixie-slim
+INCLUDE_BUILD_TOOLS ?= 0
+INSTALL_CJK_FONTS ?= 0
 LAN_ENV_FILE ?= .env.lan
 PLATFORMS ?= linux/amd64,linux/arm64
 
-.PHONY: help build multiarch-build push pull ghcr-pull bwrap-build bwrap-push bwrap-pull bwrap-smoke bwrap-inspect ungoogled-build ungoogled-multiarch-build ungoogled-push ungoogled-pull ungoogled-smoke ungoogled-inspect market-build market-push market-pull up down logs lan-up lan-down lan-logs lan-smoke podman-up podman-down podman-logs podman-smoke compose-check helm-check plugin-check dockerhub-check version-check verify upstream-check smoke market-smoke inspect ghcr-inspect market-inspect
+.PHONY: help build multiarch-build push pull ghcr-pull bwrap-build bwrap-push bwrap-pull bwrap-smoke bwrap-inspect ungoogled-build ungoogled-multiarch-build ungoogled-push ungoogled-pull ungoogled-smoke ungoogled-inspect market-build market-push market-pull up down logs lan-up lan-down lan-logs lan-smoke podman-up podman-down podman-logs podman-smoke cdocker-build cdocker-build-full cdocker-build-superagent cdocker-up cdocker-down cdocker-logs cdocker-ps cdocker-shell cdocker-smoke cdocker-superagent-up cdocker-superagent-down cdocker-superagent-logs cdocker-superagent-ssh compose-check helm-check plugin-check dockerhub-check version-check verify upstream-check smoke market-smoke inspect ghcr-inspect market-inspect
 
 help:
 	@echo "superagent-build Build the optional Super Agent prototype image (includes market)"
@@ -45,6 +58,12 @@ help:
 	@echo "lan-smoke        Test the authenticated TLS LAN gateway end to end"
 	@echo "podman-up/down   Manage the rootless Podman Compose deployment"
 	@echo "podman-smoke     Test bind ownership, Web health, and loopback ports under rootless Podman"
+	@echo "cdocker-build    Build the optimized ARM64/cdocker slim image with persistent local cache"
+	@echo "cdocker-build-full Build the optimized cdocker full image (with Chromium + noVNC)"
+	@echo "cdocker-build-superagent Build Super Agent + Market + SSH runtime on top of cdocker-full"
+	@echo "cdocker-up/down  Manage the cdocker-compose deployment (host-shared loopback safe)"
+	@echo "cdocker-superagent-up/down/logs/ssh Manage the Super Agent + SSH runtime stack"
+	@echo "cdocker-smoke    Verify CLI, glibc 2.41, PTY, Android shields, and Web startup under cdocker"
 	@echo "verify           Validate Compose and Helm rendering"
 	@echo "plugin-check     Validate and dry-pack the browser plugin"
 	@echo "dockerhub-check  Render and validate the Docker Hub overview"
@@ -234,3 +253,66 @@ ungoogled-inspect:
 
 bwrap-inspect:
 	docker buildx imagetools inspect $(IMAGE):$(BWRAP_IMAGE_VERSION)
+
+cdocker-build:
+	CD_USE_ISOLATION=1 CD_DOWNLOAD_WORKERS=8 $(CDOCKER) build \
+		--file Dockerfile.cdocker \
+		--platform $(CDOCKER_PLATFORM) \
+		--target $(CDOCKER_TARGET) \
+		--cache-from type=local,src=$(CDOCKER_CACHE_DIR) \
+		--cache-to type=local,dest=$(CDOCKER_CACHE_DIR) \
+		--build-arg DSH_VERSION=$(DSH_VERSION) \
+		--build-arg IMAGE_VERSION=$(CDOCKER_IMAGE_VERSION) \
+		--build-arg IMAGE_REVISION=$$(git describe --always --dirty) \
+		--build-arg NODE_SLIM_IMAGE=$(NODE_SLIM_IMAGE) \
+		--build-arg PNPM_VERSION=$(PNPM_VERSION) \
+		--build-arg INCLUDE_BUILD_TOOLS=$(INCLUDE_BUILD_TOOLS) \
+		--build-arg INSTALL_CJK_FONTS=$(INSTALL_CJK_FONTS) \
+		--tag $(CDOCKER_IMAGE):$(CDOCKER_IMAGE_VERSION) .
+
+cdocker-build-full:
+	$(MAKE) cdocker-build CDOCKER_TARGET=runtime-full CDOCKER_IMAGE_VERSION=$(CDOCKER_FULL_VERSION)
+
+cdocker-build-superagent:
+	CD_USE_ISOLATION=1 CD_DOWNLOAD_WORKERS=8 $(CDOCKER) build \
+		--file Dockerfile.cdocker-superagent \
+		--platform $(CDOCKER_PLATFORM) \
+		--cache-from type=local,src=$(CDOCKER_CACHE_DIR) \
+		--cache-to type=local,dest=$(CDOCKER_CACHE_DIR) \
+		--build-arg BASE_IMAGE=$(CDOCKER_IMAGE):$(CDOCKER_FULL_VERSION) \
+		--build-arg NODE_SLIM_IMAGE=$(NODE_SLIM_IMAGE) \
+		--build-arg DSH_MARKET_VERSION=$(DSH_MARKET_VERSION) \
+		--build-arg SUPERAGENT_IMAGE_VERSION=$(CDOCKER_SUPERAGENT_VERSION) \
+		--build-arg SUPERAGENT_REVISION=$(SUPERAGENT_REVISION) \
+		--build-arg IMAGE_REVISION=$$(git describe --always --dirty) \
+		--tag $(CDOCKER_IMAGE):$(CDOCKER_SUPERAGENT_VERSION) .
+
+cdocker-superagent-up:
+	$(CDOCKER_COMPOSE) -p dsh-superagent -f compose.yaml -f compose.cdocker-superagent.yaml up -d --no-build
+
+cdocker-superagent-down:
+	$(CDOCKER_COMPOSE) -p dsh-superagent -f compose.yaml -f compose.cdocker-superagent.yaml down
+
+cdocker-superagent-logs:
+	$(CDOCKER_COMPOSE) -p dsh-superagent -f compose.yaml -f compose.cdocker-superagent.yaml logs -f deepseek-harness
+
+cdocker-superagent-ssh:
+	ssh -p $(DSH_SSH_PORT) node@127.0.0.1
+
+cdocker-up:
+	$(CDOCKER_COMPOSE) -f compose.yaml -f compose.cdocker.yaml up -d --no-build
+
+cdocker-down:
+	$(CDOCKER_COMPOSE) -f compose.yaml -f compose.cdocker.yaml down
+
+cdocker-logs:
+	$(CDOCKER_COMPOSE) -f compose.yaml -f compose.cdocker.yaml logs -f deepseek-harness
+
+cdocker-ps:
+	$(CDOCKER_COMPOSE) -f compose.yaml -f compose.cdocker.yaml ps -a
+
+cdocker-shell:
+	$(CDOCKER_COMPOSE) -f compose.yaml -f compose.cdocker.yaml exec deepseek-harness bash
+
+cdocker-smoke:
+	./scripts/cdocker-smoke.sh $(CDOCKER_IMAGE):$(CDOCKER_IMAGE_VERSION) $(DSH_VERSION) $(PNPM_VERSION)

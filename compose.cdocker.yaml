@@ -1,0 +1,36 @@
+# Optimized cdocker / chroot-distro 3.3.0 overlay for rooted Android (Termux) and Linux.
+# Usage:
+#   cdocker-compose -f compose.yaml -f compose.cdocker.yaml build
+#   cdocker-compose -f compose.yaml -f compose.cdocker.yaml up -d --no-build
+services:
+  deepseek-harness:
+    build:
+      context: .
+      dockerfile: Dockerfile.cdocker
+      target: ${DSH_CDOCKER_TARGET:-runtime-slim}
+      args:
+        DSH_VERSION: ${DSH_VERSION:-0.2.3-alpha.2}
+        IMAGE_VERSION: ${DSH_CDOCKER_IMAGE_VERSION:-0.2.3-alpha.2-r1-cdocker}
+        NODE_SLIM_IMAGE: ${NODE_SLIM_IMAGE:-docker.io/library/node:24.22.3-trixie-slim}
+        PNPM_VERSION: ${PNPM_VERSION:-10.15.1}
+        INCLUDE_BUILD_TOOLS: ${INCLUDE_BUILD_TOOLS:-0}
+    image: ${DSH_CDOCKER_IMAGE:-localhost/deepseek-harness}:${DSH_CDOCKER_IMAGE_VERSION:-0.2.3-alpha.2-r1-cdocker}
+    ports:
+      - "127.0.0.1:${DSH_PORT:-3080}:${DSH_PORT:-3080}"
+    command:
+      - web
+      - --patch
+      - /opt/deepseek-harness/web.cordis.patch.yml
+      - --no-open
+      - --port
+      - "${DSH_PORT:-3080}"
+    environment:
+      # chroot-distro shares the host network stack on Android; keep DSH directly
+      # on host loopback 127.0.0.1:3080 without binding Wi-Fi/cellular interfaces.
+      DSH_WEB_RELAY_DISABLED: "1"
+      DSH_DESKTOP_ENABLED: ${DSH_DESKTOP_ENABLED:-0}
+      DSH_BROWSER_USE_ENABLED: ${DSH_BROWSER_USE_ENABLED:-0}
+      DSH_TELEMETRY_DISABLED: "1"
+      TINI_SUBREAPER: "1"
+      npm_config_store_dir: /home/node/.dsh/pnpm-store
+      HOME: /workspace

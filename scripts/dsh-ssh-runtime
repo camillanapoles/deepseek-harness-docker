@@ -1,0 +1,99 @@
+#!/bin/sh
+set -eu
+
+# Non-root loopback SSH runtime for DeepSeek Harness (cdocker / Android).
+# Runs sshd as USER node (UID 1000), strictly on 127.0.0.1:${DSH_SSH_PORT:-2222},
+# pubkey-only (no password auth, no root login), persisting keys under $DSH_HOME/ssh.
+
+if [ "${DSH_SSH_ENABLED:-0}" != "1" ]; then
+  exit 0
+fi
+
+ssh_port="${DSH_SSH_PORT:-2222}"
+case "${ssh_port}" in
+  ''|*[!0-9]*)
+    echo "dsh-ssh-runtime: invalid DSH_SSH_PORT: ${ssh_port}" >&2
+    exit 1
+    ;;
+esac
+
+ssh_dir="${DSH_HOME:-/home/node/.dsh}/ssh"
+host_key="${ssh_dir}/ssh_host_ed25519_key"
+auth_keys="${ssh_dir}/authorized_keys"
+cfg_file="/tmp/dsh-sshd_config"
+pid_file="/tmp/dsh-sshd.pid"
+
+mkdir -p "${ssh_dir}"
+chmod 0700 "${ssh_dir}" 2>/dev/null || true
+
+if [ ! -f "${host_key}" ]; then
+  ssh-keygen -q -t ed25519 -N "" -f "${host_key}"
+  chmod 0600 "${host_key}"
+fi
+
+# Seed authorized_keys from optional env var or read-only mounted pubkey file(s).
+touch "${auth_keys}"
+chmod 0600 "${auth_keys}"
+
+append_unique_key() {
+  key_line="$1"
+  [ -n "${key_line}" ] || return 0
+  case "${key_line}" in
+    \#*) return 0 ;;
+  esac
+  if ! grep -Fxq -- "${key_line}" "${auth_keys}" 2>/dev/null; then
+    printf '%s\n' "${key_line}" >> "${auth_keys}"
+  fi
+}
+
+if [ -n "${DSH_SSH_AUTHORIZED_KEYS:-}" ]; then
+  printf '%s\n' "${DSH_SSH_AUTHORIZED_KEYS}" | while IFS= read -r line; do
+    append_unique_key "${line}"
+  done
+fi
+
+for key_file in ${DSH_SSH_AUTHORIZED_KEYS_FILE:-} /run/dsh-ssh/*.pub; do
+  if [ -r "${key_file}" ] && [ -f "${key_file}" ]; then
+    while IFS= read -r line; do
+      append_unique_key "${line}"
+    done < "${key_file}"
+  fi
+done
+
+if [ ! -s "${auth_keys}" ]; then
+  echo "dsh-ssh-runtime: ${auth_keys} is empty; add a public key or mount ~/.ssh/id_ed25519.pub to /run/dsh-ssh/id_ed25519.pub to enable SSH logins" >&2
+fi
+
+cat > "${cfg_file}" <<EOF
+Port ${ssh_port}
+ListenAddress 127.0.0.1
+HostKey ${host_key}
+PidFile ${pid_file}
+AuthorizedKeysFile ${auth_keys}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin no
+UsePAM no
+StrictModes no
+AllowAgentForwarding yes
+AllowTcpForwarding local
+X11Forwarding no
+PrintMotd no
+Subsystem sftp internal-sftp
+SetEnv DSH_HOME=${DSH_HOME:-/home/node/.dsh} GH_CONFIG_DIR=${GH_CONFIG_DIR:-/home/node/.dsh/gh-superagent} npm_config_store_dir=${npm_config_store_dir:-/home/node/.dsh/pnpm-store} PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+EOF
+chmod 0600 "${cfg_file}"
+
+if [ -f "${pid_file}" ]; then
+  old_pid="$(cat "${pid_file}" 2>/dev/null || true)"
+  if [ -n "${old_pid}" ] && kill -0 "${old_pid}" 2>/dev/null; then
+    echo "dsh-ssh-runtime: sshd already running on 127.0.0.1:${ssh_port} (PID ${old_pid})"
+    exit 0
+  fi
+  rm -f "${pid_file}"
+fi
+
+/usr/sbin/sshd -f "${cfg_file}"
+echo "dsh ssh: ssh -p ${ssh_port} node@127.0.0.1 (pubkey-only, keys in ${auth_keys})"

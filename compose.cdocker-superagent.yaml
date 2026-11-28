@@ -1,0 +1,52 @@
+# Optimized cdocker Compose overlay for DeepSeek Harness Super Agent + Market + Chromium/noVNC + SSH Runtime.
+# Usage:
+#   make cdocker-build-superagent
+#   make cdocker-superagent-up
+#   make cdocker-superagent-logs
+#   make cdocker-superagent-ssh
+services:
+  deepseek-harness:
+    build:
+      context: .
+      dockerfile: Dockerfile.cdocker-superagent
+      args:
+        BASE_IMAGE: ${DSH_CDOCKER_IMAGE:-localhost/deepseek-harness}:${DSH_CDOCKER_FULL_VERSION:-0.2.3-alpha.2-r1-cdocker-full}
+        NODE_SLIM_IMAGE: ${NODE_SLIM_IMAGE:-docker.io/library/node:24.22.3-trixie-slim}
+        DSH_MARKET_VERSION: ${DSH_MARKET_VERSION:-1.66.9}
+        SUPERAGENT_IMAGE_VERSION: ${DSH_CDOCKER_SUPERAGENT_VERSION:-0.2.3-alpha.2-r1-cdocker-superagent}
+        SUPERAGENT_REVISION: ${SUPERAGENT_REVISION:-6337fc823ce20251c8de8085948165c81aaa701e}
+    image: ${DSH_CDOCKER_IMAGE:-localhost/deepseek-harness}:${DSH_CDOCKER_SUPERAGENT_VERSION:-0.2.3-alpha.2-r1-cdocker-superagent}
+    ports:
+      - "127.0.0.1:${DSH_SUPERAGENT_PORT:-3080}:${DSH_SUPERAGENT_PORT:-3080}"
+      - "127.0.0.1:${DSH_DESKTOP_PORT:-6080}:6080"
+      - "127.0.0.1:${DSH_SSH_PORT:-2222}:${DSH_SSH_PORT:-2222}"
+    command:
+      - --profile
+      - web
+      - --patch
+      - /opt/deepseek-harness/web.cordis.patch.yml
+      - --no-open
+      - --port
+      - "${DSH_SUPERAGENT_PORT:-3080}"
+    environment:
+      DSH_SUPERAGENT_PUBLIC_PORT: "${DSH_SUPERAGENT_PORT:-3080}"
+      DSH_DESKTOP_PUBLIC_PORT: "${DSH_DESKTOP_PORT:-6080}"
+      DSH_WEB_RELAY_DISABLED: "1"
+      DSH_DESKTOP_ENABLED: "${DSH_DESKTOP_ENABLED:-1}"
+      DSH_BROWSER_USE_ENABLED: "${DSH_BROWSER_USE_ENABLED:-1}"
+      DISPLAY: ":99"
+      XDG_RUNTIME_DIR: "/tmp/runtime-node"
+      DSH_SSH_ENABLED: "${DSH_SSH_ENABLED:-1}"
+      DSH_SSH_PORT: "${DSH_SSH_PORT:-2222}"
+      DSH_TELEMETRY_DISABLED: "1"
+      TINI_SUBREAPER: "1"
+      npm_config_store_dir: /home/node/.dsh/pnpm-store
+      HOME: /workspace
+    volumes:
+      - dsh-superagent-home:/home/node/.dsh
+      - ${DSH_SUPERAGENT_WORKSPACE:-dsh-superagent-workspace}:/workspace
+      - ${DSH_SSH_PUBKEY_FILE:-~/.ssh/id_ed25519.pub}:/run/dsh-ssh/id_ed25519.pub:ro
+
+volumes:
+  dsh-superagent-home:
+  dsh-superagent-workspace:

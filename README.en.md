@@ -1,6 +1,8 @@
 # DeepSeek Harness Docker
 
-English | [简体中文](README.md)
+English | [简体中文](README.md) | [Termux / chroot-distro (`cdocker`) Guide (PT-BR)](CDOCKER.md)
+
+> **Termux / `chroot-distro` (`cdocker`) Fork (`camillanapoles`)**: This fork adds optimized ARM64 `cdocker` / `chroot-distro 3.3.0` packaging for **DSH (`@deepseek-ai/dsh`)** on rooted Android (Termux) and Linux — including `Dockerfile.cdocker` (`runtime-slim` & `runtime-full`), `Dockerfile.cdocker-superagent` (Market + Super Agent + non-root loopback SSH runtime), host-shared loopback relay safety (`DSH_WEB_RELAY_DISABLED=1`), and `make cdocker-*` targets. See [`CDOCKER.md`](CDOCKER.md) and [`camillanapoles/cdocker`](https://github.com/camillanapoles/cdocker).
 
 [![Upstream DSH](https://img.shields.io/github/v/release/deepseek-ai/deepseek-harness?include_prereleases&sort=semver&label=upstream%20DSH)](https://github.com/deepseek-ai/deepseek-harness/releases)
 [![Container Release](https://img.shields.io/github/v/release/runzhliu/deepseek-harness-docker?include_prereleases&sort=semver&label=container%20release)](https://github.com/runzhliu/deepseek-harness-docker/releases)
